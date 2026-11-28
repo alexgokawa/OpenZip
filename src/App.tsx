@@ -19,6 +19,7 @@ import {
   Image as ImageIcon,
   Info,
   Loader2,
+  Lock,
   PackageOpen,
   RotateCcw,
   RotateCw,
@@ -1419,6 +1420,65 @@ function App() {
         text: error instanceof Error ? error.message : 'Extraction failed.',
       })
     } finally {
+      setBusy(null)
+    }
+  }, [archive, busy, selectedEntryNames])
+
+  const handleCreateEncrypted = useCallback(async () => {
+    const ipc = ipcRef.current
+    if (!ipc || busy) return
+    setStatus({ tone: 'info', text: 'Creating protected archive…' })
+    try {
+      const result = (await ipc.invoke('archive:createEncrypted')) as {
+        ok: boolean
+        canceled?: boolean
+        error?: string
+        message?: string
+        filePath?: string
+      }
+      if (!result || result.canceled) {
+        setStatus({ tone: 'info', text: 'Ready' })
+        return
+      }
+      if (!result.ok) {
+        setStatus({ tone: 'error', text: result.error ?? 'Could not create the archive.' })
+        return
+      }
+      setStatus({ tone: 'success', text: result.message ?? 'Protected archive created.' })
+    } catch (error) {
+      setStatus({
+        tone: 'error',
+        text: error instanceof Error ? error.message : 'Could not create the archive.',
+      })
+    }
+  }, [busy])
+
+  const handleProtectSelected = useCallback(async () => {
+    const ipc = ipcRef.current
+    if (!ipc || !archive || busy || !selectedEntryNames || selectedEntryNames.length === 0) return
+    setBusy('extracting')
+    setStatus({ tone: 'info', text: 'Creating protected archive…' })
+    try {
+      const result = (await ipc.invoke('archive:protectSelected', {
+        filePath: archive.filePath,
+        entries: selectedEntryNames,
+      })) as { ok: boolean; canceled?: boolean; error?: string; message?: string }
+      if (!result || result.canceled) {
+        setStatus({ tone: 'info', text: 'Ready' })
+        return
+      }
+      if (!result.ok) {
+        setStatus({ tone: 'error', text: result.error ?? 'Could not create the archive.' })
+        return
+      }
+      setStatus({ tone: 'success', text: result.message ?? 'Protected archive created.' })
+    } catch (error) {
+      setStatus({
+        tone: 'error',
+        text: error instanceof Error ? error.message : 'Could not create the archive.',
+      })
+    } finally {
+      setProgress(null)
       setBusy(null)
     }
   }, [archive, busy, selectedEntryNames])
@@ -2875,12 +2935,32 @@ function App() {
         <button
           type="button"
           className="tool-btn"
+          onClick={() => void handleCreateEncrypted()}
+          disabled={busy !== null}
+          title="Create a password-protected 7z archive"
+        >
+          <Lock size={16} />
+          <span>Create Protected</span>
+        </button>
+        <button
+          type="button"
+          className="tool-btn"
           onClick={() => void handleExtractTo()}
           disabled={!archive || busy !== null}
           title="Extract To (Ctrl+E)"
         >
           {extracting ? <Loader2 size={16} className="spin" /> : <Download size={16} />}
           <span>Extract To</span>
+        </button>
+        <button
+          type="button"
+          className="tool-btn"
+          onClick={() => void handleProtectSelected()}
+          disabled={!archive || busy !== null || selected.size === 0}
+          title="Protect the selected items with a password (new 7z archive)"
+        >
+          <Lock size={16} />
+          <span>Protect Selected</span>
         </button>
         <button
           type="button"

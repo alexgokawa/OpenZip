@@ -1414,7 +1414,320 @@ function rawSevenStderr(error) {
     .join(' | ');
 }
 
+/* ------------------------------------------------------------------ */
+/* Archive passwords                                                   */
+/* ------------------------------------------------------------------ */
+
+// Passwords typed this session, keyed by archive path. Memory only, never written to disk.
+const archivePasswords = new Map();
+// 7-Zip aborts with "Break signaled" when it needs a password but stdin is closed.
+const PASSWORD_ERROR_RE = /password|encrypted|break signaled/i;
+
+/** Small modal window with a password field. Resolves to the text, or null when cancelled. */
+function askPassword(archive, wrong) {
+  return new Promise((resolve) => {
+    const channel = `openzip:password:${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const win = new BrowserWindow({
+      width: 440,
+      height: 230,
+      parent,
+      modal: Boolean(parent),
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      autoHideMenuBar: true,
+      show: false,
+      title: 'Password required',
+      backgroundColor: '#1e1e1e',
+      webPreferences: { nodeIntegration: true, contextIsolation: false },
+    });
+    win.removeMenu();
+
+    let finished = false;
+    const finish = (value) => {
+      if (finished) return;
+      finished = true;
+      ipcMain.removeAllListeners(channel);
+      if (!win.isDestroyed()) win.close();
+      resolve(value);
+    };
+    ipcMain.once(channel, (_event, value) => finish(typeof value === 'string' ? value : null));
+    win.on('closed', () => finish(null));
+
+    const html = [
+      '<!doctype html><html><head><meta charset="utf-8"><title>Password required</title>',
+      '<style>',
+      'body{margin:0;padding:18px;font:14px Segoe UI,sans-serif;background:#1e1e1e;color:#e6e6e6}',
+      '#t{margin-bottom:6px;word-break:break-all}',
+      '#e{color:#ff7b72;min-height:18px;margin-bottom:6px;font-size:13px}',
+      'input{width:100%;box-sizing:border-box;padding:8px;font-size:14px;background:#2b2b2b;color:#fff;border:1px solid #555;border-radius:4px}',
+      '.row{margin-top:16px;text-align:right}',
+      'button{padding:7px 18px;margin-left:8px;font-size:14px;border-radius:4px;border:1px solid #555;background:#333;color:#fff;cursor:pointer}',
+      'button.ok{background:#2f6fd6;border-color:#2f6fd6}',
+      '</style></head><body>',
+      '<form id="f"><div id="t"></div><div id="e"></div>',
+      '<input id="p" type="password" autofocus autocomplete="off" spellcheck="false">',
+      '<div class="row"><button type="button" id="c">Cancel</button><button class="ok" type="submit">OK</button></div></form>',
+      '<script>',
+      'const { ipcRenderer } = require("electron");',
+      'const d = JSON.parse(decodeURIComponent(location.hash.slice(1)));',
+      'document.getElementById("t").textContent = "Enter the password for " + d.name;',
+      'document.getElementById("e").textContent = d.wrong ? "That password did not work. Try again." : "";',
+      'document.getElementById("f").addEventListener("submit", (ev) => { ev.preventDefault(); ipcRenderer.send(d.channel, document.getElementById("p").value); });',
+      'document.getElementById("c").addEventListener("click", () => ipcRenderer.send(d.channel, null));',
+      'document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") ipcRenderer.send(d.channel, null); });',
+      'document.getElementById("p").focus();',
+      '</script></body></html>',
+    ].join('');
+    const info = JSON.stringify({ name: path.basename(archive), wrong: Boolean(wrong), channel });
+    win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}#${encodeURIComponent(info)}`);
+    win.once('ready-to-show', () => win.show());
+  });
+}
+
+/**
+ * Run `run(password)`; when 7-Zip reports a missing or wrong password, ask for one and retry.
+ * `password` is undefined until the user has typed one for this archive.
+ */
+async function withArchivePassword(archive, run) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const stored = archivePasswords.get(archive);
+    try {
+      return await run(stored);
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      if (!PASSWORD_ERROR_RE.test(message)) throw error;
+      if (stored !== undefined) archivePasswords.delete(archive);
+      const typed = await askPassword(archive, stored !== undefined || attempt > 0);
+      if (typed === null || typed === '') {
+        throw new Error('A password is required to open this archive.');
+      }
+      archivePasswords.set(archive, typed);
+    }
+  }
+  throw new Error('Wrong password.');
+}
+
+/** Modal window asking for a NEW password (typed twice). Resolves {password, hideNames} or null. */
+function askNewPassword() {
+  return new Promise((resolve) => {
+    const channel = `openzip:newpassword:${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const win = new BrowserWindow({
+      width: 460,
+      height: 330,
+      parent,
+      modal: Boolean(parent),
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      autoHideMenuBar: true,
+      show: false,
+      title: 'Protect with a password',
+      backgroundColor: '#1e1e1e',
+      webPreferences: { nodeIntegration: true, contextIsolation: false },
+    });
+    win.removeMenu();
+
+    let finished = false;
+    const finish = (value) => {
+      if (finished) return;
+      finished = true;
+      ipcMain.removeAllListeners(channel);
+      if (!win.isDestroyed()) win.close();
+      resolve(value);
+    };
+    ipcMain.once(channel, (_event, value) => finish(value && typeof value.password === 'string' ? value : null));
+    win.on('closed', () => finish(null));
+
+    const html = [
+      '<!doctype html><html><head><meta charset="utf-8"><title>Protect with a password</title>',
+      '<style>',
+      'body{margin:0;padding:18px;font:14px Segoe UI,sans-serif;background:#1e1e1e;color:#e6e6e6}',
+      'label{display:block;margin:10px 0 4px}',
+      '#e{color:#ff7b72;min-height:18px;margin-top:8px;font-size:13px}',
+      'input[type=password]{width:100%;box-sizing:border-box;padding:8px;font-size:14px;background:#2b2b2b;color:#fff;border:1px solid #555;border-radius:4px}',
+      '.chk{margin-top:12px}.chk label{display:inline;margin-left:6px}',
+      '.row{margin-top:14px;text-align:right}',
+      'button{padding:7px 18px;margin-left:8px;font-size:14px;border-radius:4px;border:1px solid #555;background:#333;color:#fff;cursor:pointer}',
+      'button.ok{background:#2f6fd6;border-color:#2f6fd6}',
+      '</style></head><body>',
+      '<form id="f"><label for="a">Password</label><input id="a" type="password" autocomplete="off" spellcheck="false">',
+      '<label for="b">Repeat password</label><input id="b" type="password" autocomplete="off" spellcheck="false">',
+      '<div class="chk"><input id="h" type="checkbox" checked><label for="h">Also hide file names (AES-256)</label></div>',
+      '<div id="e"></div>',
+      '<div class="row"><button type="button" id="c">Cancel</button><button class="ok" type="submit">Create</button></div></form>',
+      '<script>',
+      'const { ipcRenderer } = require("electron");',
+      'const channel = decodeURIComponent(location.hash.slice(1));',
+      'const $ = (id) => document.getElementById(id);',
+      '$("f").addEventListener("submit", (ev) => {',
+      '  ev.preventDefault();',
+      '  if (!$("a").value) { $("e").textContent = "Type a password."; return; }',
+      '  if ($("a").value !== $("b").value) { $("e").textContent = "The two passwords do not match."; return; }',
+      '  ipcRenderer.send(channel, { password: $("a").value, hideNames: $("h").checked });',
+      '});',
+      '$("c").addEventListener("click", () => ipcRenderer.send(channel, null));',
+      'document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") ipcRenderer.send(channel, null); });',
+      '$("a").focus();',
+      '</script></body></html>',
+    ].join('');
+    win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}#${encodeURIComponent(channel)}`);
+    win.once('ready-to-show', () => win.show());
+  });
+}
+
+/** Write `sources` (absolute paths) into an AES-256 encrypted .7z at `out`. */
+async function writeEncryptedSevenZip(out, sources, creds) {
+  await new Promise((resolve, reject) => {
+    let stream;
+    try {
+      stream = Seven.add(out, sources, {
+        $bin: resolveSevenZipBinary(),
+        charset: 'UTF-8',
+        archiveType: '7z',
+        password: creds.password,
+        noWildcards: true,
+        $raw: ['-mx=5', creds.hideNames ? '-mhe=on' : '-mhe=off'],
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    try {
+      stream._childProcess?.stdin?.end();
+    } catch {
+      /* already finished */
+    }
+    let settled = false;
+    stream.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(describeSevenError(error)));
+    });
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const child = stream._childProcess;
+      const exitCode = child && typeof child.exitCode === 'number' ? child.exitCode : 0;
+      if (stream.err || exitCode !== 0) {
+        reject(new Error(stream.err ? describeSevenError(stream.err) : `7-Zip exited with code ${exitCode}`));
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+/** Pick files/folders, ask for a password, and write an AES-256 encrypted .7z. */
+async function createEncryptedArchive() {
+  // Windows shows only folders when a picker asks for files and folders together,
+  // so ask which one first.
+  const kind = await dialog.showMessageBox(mainWindow, {
+    type: 'question',
+    title: 'Create protected archive',
+    message: 'What do you want to protect?',
+    buttons: ['Folder', 'Files', 'Cancel'],
+    defaultId: 0,
+    cancelId: 2,
+    noLink: true,
+  });
+  if (kind.response === 2) return { ok: false, canceled: true };
+  const pick = await dialog.showOpenDialog(mainWindow, {
+    title: kind.response === 0 ? 'Choose the folder to protect' : 'Choose the files to protect',
+    properties: kind.response === 0 ? ['openDirectory', 'multiSelections'] : ['openFile', 'multiSelections'],
+  });
+  if (pick.canceled || pick.filePaths.length === 0) return { ok: false, canceled: true };
+
+  const creds = await askNewPassword();
+  if (!creds) return { ok: false, canceled: true };
+
+  const first = pick.filePaths[0];
+  const defaultName = `${pick.filePaths.length === 1 ? path.basename(first) : 'protected'}.7z`;
+  const save = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save the protected archive',
+    defaultPath: path.join(path.dirname(first), defaultName),
+    filters: [{ name: '7z archives', extensions: ['7z'] }],
+  });
+  if (save.canceled || !save.filePath) return { ok: false, canceled: true };
+
+  let out = save.filePath;
+  if (!/\.7z$/i.test(out)) out += '.7z';
+  if (pick.filePaths.some((item) => path.resolve(item).toLowerCase() === path.resolve(out).toLowerCase())) {
+    throw new Error('Choose a different name: the archive cannot replace the item being protected.');
+  }
+  // The save dialog already confirmed the overwrite; 7-Zip would otherwise append to it.
+  fs.rmSync(out, { force: true });
+
+  await writeEncryptedSevenZip(out, pick.filePaths, creds);
+
+  archivePasswords.set(out, creds.password);
+  return { ok: true, filePath: out, message: `Created protected archive ${path.basename(out)}` };
+}
+
+ipcMain.handle('archive:createEncrypted', async () => {
+  try {
+    return await createEncryptedArchive();
+  } catch (error) {
+    logError('archive:createEncrypted', error);
+    return { ok: false, error: error.message || String(error) };
+  }
+});
+
+/** Unpack the selected entries of an open archive to a temp folder and re-pack them encrypted. */
+async function protectSelectedEntries({ filePath, entries }) {
+  if (!filePath) throw new Error('No archive is open.');
+  if (!Array.isArray(entries) || entries.length === 0) throw new Error('Select files or folders first.');
+
+  const creds = await askNewPassword();
+  if (!creds) return { ok: false, canceled: true };
+
+  const baseName = path.basename(filePath).replace(/\.[^.]+$/, '');
+  const save = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save the protected archive',
+    defaultPath: path.join(path.dirname(filePath), `${baseName}-protected.7z`),
+    filters: [{ name: '7z archives', extensions: ['7z'] }],
+  });
+  if (save.canceled || !save.filePath) return { ok: false, canceled: true };
+
+  let out = save.filePath;
+  if (!/\.7z$/i.test(out)) out += '.7z';
+  if (path.resolve(out).toLowerCase() === path.resolve(filePath).toLowerCase()) {
+    throw new Error('Choose a different name: the protected archive cannot replace the open archive.');
+  }
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openzip-protect-'));
+  try {
+    await extractArchive({ filePath, outputDir: tempRoot, entries });
+    const sources = fs.readdirSync(tempRoot).map((name) => path.join(tempRoot, name));
+    if (sources.length === 0) throw new Error('Nothing was extracted from the selection.');
+    fs.rmSync(out, { force: true });
+    await writeEncryptedSevenZip(out, sources, creds);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+
+  archivePasswords.set(out, creds.password);
+  return { ok: true, filePath: out, message: `Created protected archive ${path.basename(out)}` };
+}
+
+ipcMain.handle('archive:protectSelected', async (_event, payload) => {
+  try {
+    return await protectSelectedEntries(payload || {});
+  } catch (error) {
+    logError('archive:protectSelected', error);
+    return { ok: false, error: error.message || String(error) };
+  }
+});
+
 function runSevenZip(method, archive, options, onEvent) {
+  return withArchivePassword(archive, (password) =>
+    runSevenZipOnce(method, archive, password ? { ...options, password } : options, onEvent),
+  );
+}
+
+function runSevenZipOnce(method, archive, options, onEvent) {
   return new Promise((resolve, reject) => {
     // Rejects with a readable message and records 7-Zip's raw output in the error log.
     const rejectLogged = (error, exitCode) => {
@@ -1662,7 +1975,13 @@ function cachedMetaFor(filePath, stat) {
  * Extract with node-7z (`7z.extractFull`). `selectedEntries` limits extraction
  * to the chosen files/folders; without it the whole archive is unpacked.
  */
-function extractWithSevenZip({ filePath, outputDir, selectedEntries, format, meta }) {
+function extractWithSevenZip(args) {
+  return withArchivePassword(args.filePath, (password) =>
+    extractWithSevenZipOnce({ ...args, password }),
+  );
+}
+
+function extractWithSevenZipOnce({ filePath, outputDir, selectedEntries, format, meta, password }) {
   const knownFiles = meta
     ? new Set(meta.entries.filter((entry) => !entry.isDirectory).map((entry) => entry.name))
     : null;
@@ -1727,6 +2046,7 @@ function extractWithSevenZip({ filePath, outputDir, selectedEntries, format, met
       yes: true,
       overwrite: 'a',
     };
+    if (password) options.password = password;
 
     if (selection) {
       if (needsListFile) {
@@ -1803,6 +2123,7 @@ function extractWithSevenZip({ filePath, outputDir, selectedEntries, format, met
         return;
       }
       if (exitCode !== 0) {
+        logError('7zip:extract', `exit=${exitCode}`, `archive=${filePath}`);
         reject(new Error(`7-Zip exited with code ${exitCode} while extracting ${path.basename(filePath)}`));
         return;
       }

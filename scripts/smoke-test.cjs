@@ -40,6 +40,7 @@ Module._load = function (request) {
         whenReady: () => new Promise(() => {}),
         on: () => {},
         getPath: () => smokeUserData,
+        getVersion: () => '0.0.0-smoke',
         quit: () => {},
       },
       BrowserWindow: class {
@@ -1069,7 +1070,7 @@ async function main() {
   const cabPath = path.join(work, 'sample.cab');
   const cabArgs = [path.join(sourceDir, 'manifest.sii'), cabPath];
   const makeCab = spawnSync('makecab.exe', cabArgs, { windowsHide: true, encoding: 'utf8' });
-  if (makeNestedCab.status === 0 && fs.existsSync(nestedCabPath)) {
+  if (makeCab.status === 0 && fs.existsSync(cabPath)) {
     const openCab = await handlers.get('archive:read')(null, cabPath);
     assert(openCab.ok === true, `archive:read returns ok for CAB (${openCab.error || ''})`);
     assert(openCab.format === 'cab', 'CAB format detected');
